@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClickBench radar and map</title>
+<style>
+:root { --bg:#191919; --panel:#202020; --text:#efefef; --text2:#9c9c9c; --grid:#3a3a3a; --accent:#e76624; }
+* { box-sizing: border-box; }
+html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+body { display:grid; grid-template-columns: minmax(0, 1fr) 420px; grid-template-rows: auto minmax(0, 1fr); height:100vh; overflow:hidden; }
+header { grid-column: 1 / 3; padding:12px 18px 6px; border-bottom:1px solid #2c2c2c; display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; }
+h1 { font-size:19px; margin:0; }
+.sub { color:var(--text2); font-size:12.5px; margin:0; }
+.grp { display:flex; gap:4px; align-items:center; }
+.grp span { color:var(--text2); font-size:12.5px; margin-right:4px; }
+button, input[type=search] { background:#2b2b2b; color:var(--text); border:1px solid #3d3d3d; border-radius:6px; padding:4px 8px; font:inherit; font-size:13px; }
+button.on { background:#3a2a20; border-color:var(--accent); color:#fff; }
+#left { position:relative; min-height:0; }
+#radar { width:100%; height:100%; display:block; }
+#right { border-left:1px solid #2c2c2c; display:grid; grid-template-rows: auto 330px auto minmax(0, 1fr); min-height:0; padding:10px 14px; gap:6px; background:var(--panel); }
+#map { width:392px; height:330px; display:block; cursor:crosshair; }
+#list { overflow-y:auto; font-size:13px; border-top:1px solid #2c2c2c; padding-top:4px; }
+#list label { display:flex; gap:6px; align-items:center; padding:1px 0; cursor:pointer; }
+#list .sw { width:10px; height:10px; border-radius:3px; display:inline-block; flex:none; }
+#list .g { margin-left:auto; color:var(--text2); font-variant-numeric: tabular-nums; }
+#sel { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:12.5px; }
+#sel span { display:inline-flex; gap:5px; align-items:center; }
+#tip { position:absolute; pointer-events:none; background:#111d; border:1px solid #444; border-radius:6px; padding:7px 9px; font-size:12.5px; max-width:460px; display:none; z-index:5; }
+#tip code { color:#cfcfcf; font-size:11.5px; white-space:pre-wrap; word-break:break-word; display:block; margin:4px 0; }
+#tip table { border-collapse:collapse; } #tip td { padding:0 6px 0 0; font-variant-numeric: tabular-nums; }
+a { color:#84b9f3; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ClickBench radar</h1>
+  <div class="grp"><span>Data</span><button data-src="hardware" class="on">hardware (ClickHouse on 213 machines)</button><button data-src="systems">systems (on c6a.4xlarge)</button></div>
+  <div class="grp"><span>Run</span><button data-run="hot" class="on">hot</button><button data-run="cold">cold</button></div>
+  <div class="grp"><span>Center</span><button data-base="first" class="on">first selected = ×1</button><button data-base="best">fastest per query = outer circle</button></div>
+  <p class="sub" style="width:100%">One spoke per query of <a href="https://github.com/ClickHouse/ClickBench" target="_blank" rel="noopener">ClickBench</a>, log radius. Bands: percentiles over all entries (p10 to p90, p25 to p75, median). The map on the right places every entry by the shape of its 43 query times (principal components of the log relative times), so entries that are fast and slow on the same queries sit together. A query that did not run counts as twice the slowest entry in the geomean. Click points or names to compare (up to 8). Idea: <a href="https://github.com/ClickHouse/ClickBench/issues/3571" target="_blank" rel="noopener">ClickBench#3571</a>.</p>
+</header>
+<div id="left"><canvas id="radar"></canvas></div>
+<div id="right">
+  <div id="sel"></div>
+  <canvas id="map" width="784" height="660"></canvas>
+  <input type="search" id="q" placeholder="filter by name">
+  <div id="list"></div>
+</div>
+<div id="tip"></div>
+<script>
+const DATA = /*DATA*/null;
+const PAL = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23', '#9887ef', '#eb6263'];
+const SEQ = ['#0e3d7e','#1757ac','#2370cd','#338ced','#6aabf1','#9dc8f7','#cce3fd'].map(h => [1,3,5].map(i => parseInt(h.substr(i,2),16)));
+function seq(t) { if (!isFinite(t)) t = 0; t = Math.max(0, Math.min(1, t)) * (SEQ.length - 1); const i = Math.min(SEQ.length - 2, Math.floor(t)), f = t - i; return `rgb(${SEQ[i].map((c, k) => (c + (SEQ[i+1][k] - c) * f) | 0)})`; }
+const NQ = 43;
+const S = { src: 'hardware', run: 'hot', base: 'first', sel: { hardware: [], systems: [] }, filter: '', hoverQ: null, hoverPt: null };
+const DEFAULTS = { hardware: ['AWS c5a.24xlarge', 'AWS c6a.48xlarge', 'AWS c7a.48xlarge', 'AWS c8a.48xlarge'], systems: ['ClickHouse', 'DuckDB', 'Umbra', 'StarRocks'] };
+let E = null; // entries of the current source: {n, t[], ratio[], geo, x, y}
+function prepare() {
+  const rows = DATA[S.src].map(r => ({ n: r.n, t: r[S.run] })).filter(r => r.t.filter(x => x != null).length >= 20);
+  const best = Array.from({length: NQ}, (_, q) => Math.min(...rows.map(r => r.t[q]).filter(x => x != null)));
+  for (const r of rows) r.ratio = r.t.map((x, q) => x == null ? null : (0.01 + x) / (0.01 + best[q]));
+  // a query that did not run counts as twice the slowest entry for it, in the geomean and on the map
+  const worst = Array.from({length: NQ}, (_, q) => Math.max(...rows.map(r => r.ratio[q]).filter(x => x != null)));
+  for (const r of rows) { r.n_ok = r.ratio.filter(x => x != null).length; r.geo = Math.exp(r.ratio.reduce((a, x, q) => a + Math.log(x == null ? 2 * worst[q] : x), 0) / NQ); }
+  const X = rows.map(r => r.ratio.map((x, q) => Math.log(x == null ? 2 * worst[q] : x)));
+  const mean = Array.from({length: NQ}, (_, q) => X.reduce((a, v) => a + v[q], 0) / X.length);
+  const Xc = X.map(v => v.map((x, q) => x - mean[q]));
+  const C = Array.from({length: NQ}, (_, a) => Array.from({length: NQ}, (_, b) => Xc.reduce((s, v) => s + v[a] * v[b], 0)));
+  function pc(defl) {
+    let v = Array.from({length: NQ}, (_, i) => Math.sin(i + 1 + defl.length));
+    for (let it = 0; it < 300; ++it) {
+      let w = C.map(row => row.reduce((s, c, j) => s + c * v[j], 0));
+      for (const d of defl) { const p = w.reduce((s, x, i) => s + x * d[i], 0); w = w.map((x, i) => x - p * d[i]); }
+      const n = Math.hypot(...w); v = w.map(x => x / n);
+    }
+    return v;
+  }
+  const p1 = pc([]), p2 = pc([p1]);
+  // orient: positive x = slower overall
+  const s1 = Math.sign(p1.reduce((a, x) => a + x, 0)) || 1;
+  rows.forEach((r, i) => { r.x = s1 * Xc[i].reduce((s, x, q) => s + x * p1[q], 0); r.y = Xc[i].reduce((s, x, q) => s + x * p2[q], 0); });
+  E = rows;
+  if (!S.sel[S.src].length) S.sel[S.src] = DEFAULTS[S.src].map(n => E.findIndex(e => e.n === n)).filter(i => i >= 0);
+}
+const rc = document.getElementById('radar'), rg = rc.getContext('2d');
+let RW = 0, RH = 0, DPR = 1, geom = null;
+function resize() { DPR = window.devicePixelRatio || 1; RW = rc.clientWidth; RH = rc.clientHeight; rc.width = RW * DPR; rc.height = RH * DPR; drawRadar(); }
+function relTo() {   // per entry: values to plot (ratio of time, >1 = slower), relative to the chosen center
+  const sel = S.sel[S.src];
+  if (S.base === 'first' && sel.length) { const b = E[sel[0]]; return e => e.ratio.map((x, q) => (x == null || b.ratio[q] == null) ? null : x / b.ratio[q]); }
+  return e => e.ratio;
+}
+function drawRadar() {
+  if (!E) return;
+  rg.setTransform(DPR, 0, 0, DPR, 0, 0); rg.clearRect(0, 0, RW, RH);
+  const cx = RW / 2, cy = RH / 2 + 4, R = Math.min(RW, RH) * 0.41;
+  const rel = relTo(), first = S.base === 'first' && S.sel[S.src].length;
+  // radius: speed-up, log2; first: from 1/16 (slower) to 16 (faster) with ×1 at 0.5; best: 1 (outer) to 10^4 slower (center)
+  const rOf = first ? (x => { const s = -Math.log2(x); return R * Math.max(0, Math.min(1, 0.5 + s / 8)); })
+                    : (x => R * Math.max(0, Math.min(1, 1 - Math.log10(x) / 4)));
+  geom = { cx, cy, R };
+  rg.font = '12px system-ui'; rg.lineWidth = 1;
+  const rings = first ? [[1/16, '16× slower'], [1/4, '4× slower'], [1, '×1'], [4, '4× faster'], [16, '16× faster']] : [[1, 'fastest'], [10, '10× slower'], [100, '100×'], [1000, '1000×']];
+  for (const [k, lab] of rings) { const r = rOf(first ? 1 / k : k); rg.strokeStyle = (first && k === 1) ? '#8a8a8a' : '#3a3a3a'; rg.setLineDash(first && k === 1 ? [6, 5] : []); rg.beginPath(); rg.arc(cx, cy, r, 0, 7); rg.stroke(); rg.setLineDash([]); rg.fillStyle = '#9c9c9c'; rg.fillText(lab, cx + 5, cy - r + 14); }
+  for (let q = 0; q < NQ; ++q) { const a = 2 * Math.PI * q / NQ; rg.strokeStyle = S.hoverQ === q ? '#8a8a8a' : '#2a2a2a'; rg.beginPath(); rg.moveTo(cx, cy); rg.lineTo(cx + R * Math.sin(a), cy - R * Math.cos(a)); rg.stroke();
+    rg.fillStyle = S.hoverQ === q ? '#efefef' : '#9c9c9c'; rg.textAlign = 'center'; rg.fillText('Q' + q, cx + (R + 18) * Math.sin(a), cy - (R + 18) * Math.cos(a) + 4); }
+  rg.textAlign = 'left';
+  // bands
+  const vals = E.map(rel);
+  const pct = p => Array.from({length: NQ}, (_, q) => { const v = vals.map(r => r[q]).filter(x => x != null).sort((a, b) => a - b); return v.length ? v[Math.min(v.length - 1, Math.floor(p * (v.length - 1)))] : null; });
+  const P = Object.fromEntries([0.1, 0.25, 0.5, 0.75, 0.9].map(p => [p, pct(p)]));
+  function path(v) { const pts = []; for (let q = 0; q <= NQ; ++q) { const x = v[q % NQ]; const a = 2 * Math.PI * q / NQ, r = x == null ? 0 : rOf(x); pts.push([cx + r * Math.sin(a), cy - r * Math.cos(a)]); } return pts; }
+  function band(lo, hi, color) { const A = path(lo), B = path(hi).reverse(); rg.beginPath(); A.forEach((p, i) => i ? rg.lineTo(...p) : rg.moveTo(...p)); B.forEach(p => rg.lineTo(...p)); rg.closePath(); rg.fillStyle = color; rg.fill(); }
+  band(P[0.1], P[0.9], 'rgba(23,87,172,0.30)'); band(P[0.25], P[0.75], 'rgba(51,140,237,0.30)');
+  function line(v, color, w, dash) { const pts = path(v); rg.beginPath(); pts.forEach((p, i) => i ? rg.lineTo(...p) : rg.moveTo(...p)); rg.strokeStyle = color; rg.lineWidth = w; rg.setLineDash(dash || []); rg.stroke(); rg.setLineDash([]); }
+  line(P[0.5], '#9c9c9c', 1.4, [3, 4]);
+  S.sel[S.src].forEach((i, k) => { const v = vals[i]; line(v, PAL[k], k === 0 && first ? 1.4 : 2.4); v.forEach((x, q) => { if (x == null) { const a = 2 * Math.PI * q / NQ; rg.fillStyle = PAL[k]; rg.font = '11px system-ui'; rg.fillText('×', cx + 6 * Math.sin(a) - 3, cy - 6 * Math.cos(a) + 4); } }); });
+  rg.fillStyle = '#9c9c9c'; rg.font = '12px system-ui';
+  rg.fillText(first ? `Center: ${E[S.sel[S.src][0]].n} is ×1 (the dashed circle); outward is faster.` : 'Outer circle: the fastest entry for each query; inward is slower.', 12, RH - 28);
+  rg.fillText('Dotted: the median entry. Bands: p25 to p75 and p10 to p90 of all entries. A query that did not run is drawn at the center.', 12, RH - 12);
+  drawLegend();
+}
+function drawLegend() {
+  const el = document.getElementById('sel'); el.innerHTML = '';
+  S.sel[S.src].forEach((i, k) => { const s = document.createElement('span'); s.innerHTML = `<i class="sw" style="width:14px;height:3px;background:${PAL[k]};display:inline-block"></i>${esc(E[i].n)} <span style="color:#9c9c9c">×${E[i].geo.toFixed(2)}</span>`; el.appendChild(s); });
+}
+const mc = document.getElementById('map'), mg = mc.getContext('2d');
+let mapPts = [];
+function drawMap() {
+  const Wd = mc.width, Ht = mc.height; mg.clearRect(0, 0, Wd, Ht);
+  const xs = E.map(e => e.x), ys = E.map(e => e.y);
+  const qx = v => { const s = [...v].sort((a, b) => a - b); return [s[Math.floor(s.length * 0.01)], s[Math.floor(s.length * 0.99)]]; };
+  const [x0, x1] = qx(xs), [y0, y1] = qx(ys), pad = 30;
+  const gmin = Math.log(Math.min(...E.map(e => e.geo))), gmax = Math.log(Math.max(...E.map(e => e.geo)));
+  mapPts = E.map((e, i) => [pad + (Wd - 2 * pad) * Math.max(0, Math.min(1, (e.x - x0) / (x1 - x0))), Ht - pad - (Ht - 2 * pad) * Math.max(0, Math.min(1, (e.y - y0) / (y1 - y0))), i]);
+  mg.font = '22px system-ui'; mg.fillStyle = '#9c9c9c';
+  mg.fillText('← faster overall', pad, Ht - 6); mg.textAlign = 'right'; mg.fillText('slower overall →', Wd - pad, Ht - 6); mg.textAlign = 'left';
+  mg.fillText('second component: which queries are relatively slow', pad, 22);
+  const sel = S.sel[S.src];
+  for (const [x, y, i] of mapPts) { mg.beginPath(); mg.arc(x, y, 6, 0, 7); mg.fillStyle = seq(1 - (Math.log(E[i].geo) - gmin) / (gmax - gmin)); mg.fill(); }
+  sel.forEach((i, k) => { const [x, y] = mapPts[i]; mg.beginPath(); mg.arc(x, y, 11, 0, 7); mg.strokeStyle = PAL[k]; mg.lineWidth = 4; mg.stroke(); });
+  if (S.hoverPt != null) { const [x, y] = mapPts[S.hoverPt]; mg.beginPath(); mg.arc(x, y, 9, 0, 7); mg.strokeStyle = '#fff'; mg.lineWidth = 2; mg.stroke(); }
+}
+function esc(s) { return String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]); }
+function drawList() {
+  const el = document.getElementById('list'); el.innerHTML = '';
+  const f = S.filter.toLowerCase(), sel = S.sel[S.src];
+  E.map((e, i) => [e, i]).filter(([e]) => !f || e.n.toLowerCase().includes(f)).sort((a, b) => a[0].geo - b[0].geo).forEach(([e, i]) => {
+    const k = sel.indexOf(i), l = document.createElement('label');
+    l.innerHTML = `<input type="checkbox" ${k >= 0 ? 'checked' : ''}><i class="sw" style="background:${k >= 0 ? PAL[k] : 'transparent'}"></i>${esc(e.n)}<span class="g">×${e.geo.toFixed(2)}${e.n_ok < NQ ? ` · ${e.n_ok}/43` : ''}</span>`;
+    l.querySelector('input').addEventListener('change', () => toggle(i)); el.appendChild(l);
+  });
+}
+function toggle(i) { const sel = S.sel[S.src], k = sel.indexOf(i); if (k >= 0) sel.splice(k, 1); else if (sel.length < 8) sel.push(i); redraw(); }
+function redraw() { drawRadar(); drawMap(); drawList(); }
+function group(attr, key) { document.querySelectorAll(`[data-${attr}]`).forEach(b => b.addEventListener('click', () => { document.querySelectorAll(`[data-${attr}]`).forEach(x => x.classList.toggle('on', x === b)); S[key] = b.dataset[attr]; if (key !== 'base') prepare(); redraw(); })); }
+group('src', 'src'); group('run', 'run'); group('base', 'base');
+document.getElementById('q').addEventListener('input', e => { S.filter = e.target.value; drawList(); });
+const tip = document.getElementById('tip');
+function fmt(t) { return t == null ? '—' : t < 0.1 ? (t * 1000).toFixed(1) + ' ms' : t.toFixed(3) + ' s'; }
+rc.addEventListener('mousemove', e => {
+  const r = rc.getBoundingClientRect(), mx = e.clientX - r.left - geom.cx, my = e.clientY - r.top - geom.cy;
+  if (Math.hypot(mx, my) > geom.R + 30 || Math.hypot(mx, my) < 10) { S.hoverQ = null; tip.style.display = 'none'; drawRadar(); return; }
+  let a = Math.atan2(mx, -my); if (a < 0) a += 2 * Math.PI; const q = Math.round(a / (2 * Math.PI) * NQ) % NQ;
+  S.hoverQ = q; drawRadar();
+  const rows = S.sel[S.src].map((i, k) => `<tr><td><i style="display:inline-block;width:10px;height:3px;background:${PAL[k]}"></i></td><td>${esc(E[i].n)}</td><td>${fmt(E[i].t[q])}</td><td>×${E[i].ratio[q] == null ? '—' : E[i].ratio[q].toFixed(2)}</td></tr>`).join('');
+  tip.innerHTML = `<b>Q${q}</b> (${S.run}; ×: time relative to the fastest entry)<code>${esc(DATA.queries[q])}</code><table>${rows}</table>`;
+  tip.style.display = 'block'; tip.style.left = Math.min(e.clientX + 14, window.innerWidth - 480) + 'px'; tip.style.top = Math.min(e.clientY + 14, window.innerHeight - 220) + 'px';
+});
+rc.addEventListener('mouseleave', () => { S.hoverQ = null; tip.style.display = 'none'; drawRadar(); });
+function nearest(e) { const r = mc.getBoundingClientRect(), sx = mc.width / r.width, mx = (e.clientX - r.left) * sx, my = (e.clientY - r.top) * sx; let b = null, bd = 400; for (const p of mapPts) { const d = (p[0] - mx) ** 2 + (p[1] - my) ** 2; if (d < bd) { bd = d; b = p[2]; } } return b; }
+mc.addEventListener('mousemove', e => { const i = nearest(e); S.hoverPt = i; drawMap(); if (i == null) { tip.style.display = 'none'; return; } tip.innerHTML = `<b>${esc(E[i].n)}</b><br>geomean ×${E[i].geo.toFixed(2)} of the fastest entry, ${E[i].n_ok}/43 queries<br><span style="color:#9c9c9c">click to compare</span>`; tip.style.display = 'block'; tip.style.left = (e.clientX - 300) + 'px'; tip.style.top = (e.clientY + 14) + 'px'; });
+mc.addEventListener('mouseleave', () => { S.hoverPt = null; tip.style.display = 'none'; drawMap(); });
+mc.addEventListener('click', e => { const i = nearest(e); if (i != null) toggle(i); });
+window.addEventListener('resize', resize);
+prepare(); resize(); drawMap(); drawList();
+</script>
+</body>
+</html>

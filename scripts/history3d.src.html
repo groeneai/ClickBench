@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClickHouse releases in 3D: the versions benchmark</title>
+<style>
+:root { --bg:#191919; --panel:#202020; --text:#efefef; --text2:#9c9c9c; --grid:#3a3a3a; --accent:#e76624; }
+* { box-sizing: border-box; }
+html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow:hidden; }
+#main { position:absolute; left:0; top:0; right:380px; bottom:0; }
+#c3 { width:100%; height:100%; display:block; cursor:grab; }
+#c3.drag { cursor:grabbing; }
+#side { position:absolute; right:0; top:0; width:380px; bottom:0; background:var(--panel); padding:16px 18px; overflow-y:auto; border-left:1px solid #2c2c2c; }
+h1 { font-size:19px; margin:0 0 4px; }
+.sub { color:var(--text2); font-size:12.5px; margin:0 0 12px; }
+.row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:8px 0; }
+.row label.t { width:64px; color:var(--text2); font-size:12.5px; }
+select, button { background:#2b2b2b; color:var(--text); border:1px solid #3d3d3d; border-radius:6px; padding:4px 8px; font:inherit; font-size:13px; }
+button.on { background:#3a2a20; border-color:var(--accent); color:#fff; }
+button:hover, select:hover { border-color:#5a5a5a; }
+input[type=range] { width:100%; accent-color:var(--accent); }
+#rel { font-size:22px; font-weight:700; color:var(--accent); margin-top:6px; }
+#reld { color:var(--text); }
+#relg { color:var(--text2); font-size:12.5px; }
+#radar { width:344px; height:344px; display:block; margin:6px auto 0; }
+#legend { display:flex; align-items:center; gap:8px; color:var(--text2); font-size:12px; margin-top:6px; }
+#ramp { height:10px; width:250px; border-radius:5px; }
+#tip { position:absolute; pointer-events:none; background:#111c; border:1px solid #444; border-radius:6px; padding:7px 9px; font-size:12.5px; max-width:420px; display:none; z-index:5; }
+#tip code { color:#cfcfcf; font-size:11.5px; white-space:pre-wrap; word-break:break-word; display:block; margin-top:4px; }
+#hint { position:absolute; left:16px; bottom:12px; color:var(--text2); font-size:12px; }
+a { color:#84b9f3; }
+</style>
+</head>
+<body>
+<div id="main"><canvas id="c3"></canvas><div id="hint">Drag to rotate, wheel to zoom, hover for a query, click a ring to select its release. Keys: space plays, arrows step.</div></div>
+<div id="side">
+  <h1>ClickHouse 2012 → 2026 in 3D</h1>
+  <p class="sub">The <a href="https://benchmark.clickhouse.com/versions/" target="_blank" rel="noopener">versions benchmark</a>: the same data, the same queries and the same machine (c7a.4xlarge) for 207 ClickHouse releases. Height is the release date, the angle is the query, the radius and the color are the speed of the query relative to its fastest release (log scale; the radius spans 1000×, the color 30×; a dent to the core is 1000× slower or a query that did not run). Inspired by <a href="https://github.com/ClickHouse/ClickBench/issues/3571" target="_blank" rel="noopener">ClickBench#3571</a> and the NASA climate spiral.</p>
+  <div class="row"><label class="t">Dataset</label><select id="ds"></select></div>
+  <div class="row"><label class="t">Run</label><button data-run="hot" class="on">hot</button><button data-run="cold">cold</button></div>
+  <div class="row"><label class="t">Shape</label><button data-shape="surface" class="on">surface</button><button data-shape="rings">rings</button><button data-shape="helix">helix</button></div>
+  <div class="row"><label class="t">Height</label><button data-h="date" class="on">by date</button><button data-h="index">by release</button></div>
+  <div class="row"><label class="t">Rotate</label><button id="spin" class="on">auto</button><button id="play">▶ play history</button></div>
+  <input type="range" id="slider" min="0" max="0" value="0">
+  <div id="rel"></div><div id="reld"></div><div id="relg"></div>
+  <canvas id="radar" width="688" height="688"></canvas>
+  <div id="legend"><span>×30 or slower</span><canvas id="ramp" width="300" height="10"></canvas><span>×1</span></div>
+  <p class="sub" style="margin-top:8px">The radar: the selected release (orange), the previous one (dashed) and master (white). Outer circle: the fastest release of each query; rings at 10× and 100× slower.</p>
+</div>
+<div id="tip"></div>
+<script>
+const DATA = /*DATA*/null;
+const RAMP = ['#0e3d7e','#0f4a96','#1757ac','#1b64be','#2370cd','#257de0','#338ced','#519ced','#6aabf1','#84b9f3','#9dc8f7','#b6d5f8','#cce3fd'].map(h => [1,3,5].map(i => parseInt(h.substr(i,2),16)));
+function ramp(t) { t = Math.max(0, Math.min(1, t)) * (RAMP.length - 1); const i = Math.min(RAMP.length - 2, Math.floor(t)), f = t - i; return RAMP[i].map((c, k) => c + (RAMP[i+1][k] - c) * f); }
+const MISSING = [52, 52, 52];
+const DEC = 3;
+const V = DATA.versions, NV = V.length;
+const years = V.map(v => { const d = new Date(v.d + 'T00:00:00Z'); return d.getUTCFullYear() + (d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 31622400000; });
+const state = { ds: 'hits', run: 'hot', shape: 'surface', h: 'date', spin: true, yaw: -0.9, pitch: 0.38, zoom: 1, upto: NV - 1, sel: NV - 1, playing: false, hover: null };
+const dsSel = document.getElementById('ds');
+for (const d of DATA.datasets) { const o = document.createElement('option'); o.value = d.name; o.textContent = `${d.name} (${d.size} queries)`; dsSel.appendChild(o); }
+dsSel.value = 'hits';
+let M = null; // model: nq, speed[i][q] (null = missing), ratio[i][q], z[i]
+function build() {
+  const d = DATA.datasets.find(x => x.name === state.ds), nq = d.size, off = d.offset;
+  const best = [];
+  for (let q = 0; q < nq; ++q) { let b = Infinity; for (const v of V) { const t = v[state.run][off + q]; if (t != null && t < b) b = t; } best.push(b === Infinity ? null : b); }
+  const ratio = V.map(v => Array.from({length: nq}, (_, q) => { const t = v[state.run][off + q]; return (t == null || best[q] == null) ? null : (0.01 + t) / (0.01 + best[q]); }));
+  const speed = ratio.map(r => r.map(x => x == null ? null : Math.max(0, 1 - Math.log10(x) / DEC)));
+  const geo = ratio.map(r => { let s = 0, n = 0; for (const x of r) if (x != null) { s += Math.log(x); ++n; } return n ? [Math.exp(s / n), n] : [null, 0]; });
+  const y0 = years[0], y1 = years[NV - 1];
+  const z = V.map((_, i) => state.h === 'date' ? -1.35 + 2.7 * (years[i] - y0) / (y1 - y0) : -1.35 + 2.7 * i / (NV - 1));
+  const first = V.findIndex((_, i) => ratio[i].some(x => x != null));
+  M = { d, nq, off, best, ratio, speed, geo, z, first: Math.max(0, first) };
+}
+const rad = s => s == null ? 0.22 : 0.22 + 0.78 * s;
+const c3 = document.getElementById('c3'), g = c3.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() { DPR = window.devicePixelRatio || 1; W = c3.clientWidth; H = c3.clientHeight; c3.width = W * DPR; c3.height = H * DPR; draw(); }
+function cam() {
+  const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw), cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+  const S = Math.min(W, H) * 0.3 * state.zoom, D = 6;
+  return (x, y, z) => {
+    const x1 = cy * x - sy * y, y1 = sy * x + cy * y;          // yaw around z
+    const y2 = cp * y1 - sp * z, z2 = sp * y1 + cp * z;        // pitch around x
+    const k = D / (D + y2);
+    return [W / 2 + x1 * S * k, H / 2 - z2 * S * k + 0.02 * H, y2];
+  };
+}
+let proj = [];   // for hover: [sx, sy, i, q]
+function vert(i, q) { const nq = M.nq, a = 2 * Math.PI * q / nq, r = rad(M.speed[i][q % nq]); return [r * Math.sin(a), r * Math.cos(a), M.z[i]]; }
+function colorOf(s, shade) { const c = s == null ? MISSING : ramp(0.04 + 0.96 * Math.max(0, 1 - (1 - s) * DEC / 1.5)); return `rgb(${c[0] * shade | 0},${c[1] * shade | 0},${c[2] * shade | 0})`; }
+function draw() {
+  if (!M) return;
+  g.setTransform(DPR, 0, 0, DPR, 0, 0); g.clearRect(0, 0, W, H);
+  const P = cam(), nq = M.nq, lo = M.first, hi = state.upto;
+  proj = [];
+  // ruler
+  const rxw = -1.35 * Math.cos(state.yaw) , ryw = 1.35 * Math.sin(state.yaw);
+  g.strokeStyle = '#3a3a3a'; g.fillStyle = '#9c9c9c'; g.font = '12px system-ui'; g.lineWidth = 1;
+  { const a = P(rxw, ryw, M.z[lo]), b = P(rxw, ryw, M.z[NV - 1]); g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); }
+  let lastY = -1;
+  for (let i = lo; i < NV; ++i) { const y = Math.floor(years[i]); if (y !== lastY && (i === lo || Math.floor(years[i - 1]) !== y)) { lastY = y; const p = P(rxw, ryw, M.z[i]); g.fillText(String(y), p[0] - 40, p[1] + 4); g.beginPath(); g.moveTo(p[0] - 5, p[1]); g.lineTo(p[0], p[1]); g.stroke(); } }
+  if (state.shape === 'surface') {
+    const quads = [];
+    const L = [0.45, -0.55, 0.7];
+    for (let i = lo; i < hi; ++i) for (let q = 0; q < nq; ++q) {
+      const A = vert(i, q), B = vert(i, q + 1), C = vert(i + 1, q + 1), Dd = vert(i + 1, q);
+      const pa = P(...A), pb = P(...B), pc = P(...C), pd = P(...Dd);
+      const ux = B[0] - A[0], uy = B[1] - A[1], uz = B[2] - A[2], vx = Dd[0] - A[0], vy = Dd[1] - A[1], vz = Dd[2] - A[2];
+      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx; const nl = Math.hypot(nx, ny, nz) || 1;
+      const lam = Math.abs((nx * L[0] + ny * L[1] + nz * L[2]) / nl);
+      const s0 = M.speed[i][q], s1 = M.speed[i][(q + 1) % nq];
+      const s = (s0 == null || s1 == null) ? null : (s0 + s1) / 2;
+      quads.push([(pa[2] + pb[2] + pc[2] + pd[2]) / 4, pa, pb, pc, pd, colorOf(s, 0.5 + 0.5 * lam)]);
+    }
+    quads.sort((a, b) => b[0] - a[0]);
+    for (const qd of quads) { g.fillStyle = qd[5]; g.strokeStyle = qd[5]; g.lineWidth = 0.6; g.beginPath(); g.moveTo(qd[1][0], qd[1][1]); g.lineTo(qd[2][0], qd[2][1]); g.lineTo(qd[3][0], qd[3][1]); g.lineTo(qd[4][0], qd[4][1]); g.closePath(); g.fill(); g.stroke(); }
+  } else if (state.shape === 'rings') {
+    const segs = [];
+    for (let i = lo; i <= hi; ++i) for (let q = 0; q < nq; ++q) { const a = P(...vert(i, q)), b = P(...vert(i, q + 1)); const s0 = M.speed[i][q], s1 = M.speed[i][(q + 1) % nq]; segs.push([(a[2] + b[2]) / 2, a, b, (s0 == null || s1 == null) ? null : (s0 + s1) / 2]); }
+    segs.sort((a, b) => b[0] - a[0]);
+    g.lineWidth = 1.1;
+    for (const s of segs) { g.strokeStyle = colorOf(s[3], s[0] > 0 ? 0.6 : 1); g.beginPath(); g.moveTo(s[1][0], s[1][1]); g.lineTo(s[2][0], s[2][1]); g.stroke(); }
+  } else {
+    let prev = null; g.lineWidth = 1.3;
+    for (let i = lo; i <= hi; ++i) for (let q = 0; q < nq; ++q) {
+      const zz = i < NV - 1 ? M.z[i] + (M.z[i + 1] - M.z[i]) * q / nq : M.z[i];
+      const a = 2 * Math.PI * q / nq, r = rad(M.speed[i][q]);
+      const p = P(r * Math.sin(a), r * Math.cos(a), zz);
+      if (prev) { g.strokeStyle = colorOf(M.speed[i][q], p[2] > 0 ? 0.6 : 1); g.beginPath(); g.moveTo(prev[0], prev[1]); g.lineTo(p[0], p[1]); g.stroke(); }
+      prev = p;
+    }
+  }
+  for (let i = lo; i <= hi; ++i) for (let q = 0; q < nq; ++q) { const p = P(...vert(i, q)); proj.push([p[0], p[1], i, q, p[2]]); }
+  // selected ring
+  const sel = state.sel;
+  g.strokeStyle = '#e76624'; g.lineWidth = 2.4; g.beginPath();
+  for (let q = 0; q <= nq; ++q) { const p = P(...vert(sel, q)); q ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]); }
+  g.stroke();
+  if (state.hover) { const [i, q] = state.hover; const p = P(...vert(i, q)); g.fillStyle = '#fff'; g.beginPath(); g.arc(p[0], p[1], 4, 0, 7); g.fill(); }
+}
+// radar
+const rc = document.getElementById('radar'), rg = rc.getContext('2d');
+function drawRadar() {
+  const S = rc.width, cx = S / 2, cy = S / 2, R = S * 0.42, nq = M.nq;
+  rg.clearRect(0, 0, S, S);
+  rg.strokeStyle = '#3a3a3a'; rg.lineWidth = 1.2;
+  for (const k of [0, 1, 2]) { rg.beginPath(); rg.arc(cx, cy, R * (0.22 + 0.78 * (1 - k / DEC)), 0, 7); rg.stroke(); }
+  rg.fillStyle = '#9c9c9c'; rg.font = '20px system-ui';
+  rg.fillText('10× slower', cx + 6, cy - R * (0.22 + 0.78 * 2 / 3) + 22); rg.fillText('100×', cx + 6, cy - R * (0.22 + 0.78 / 3) + 22);
+  const step = nq > 60 ? 10 : nq > 30 ? 5 : nq > 12 ? 2 : 1;
+  for (let q = 0; q < nq; ++q) { const a = 2 * Math.PI * q / nq; rg.beginPath(); rg.moveTo(cx, cy); rg.lineTo(cx + R * Math.sin(a), cy - R * Math.cos(a)); rg.strokeStyle = '#2c2c2c'; rg.stroke();
+    if (q % step === 0) { rg.fillStyle = '#9c9c9c'; rg.textAlign = 'center'; rg.fillText('Q' + q, cx + (R + 24) * Math.sin(a), cy - (R + 24) * Math.cos(a) + 7); } }
+  rg.textAlign = 'left';
+  function shape(i, color, width, dash, fill) {
+    rg.beginPath();
+    for (let q = 0; q <= nq; ++q) { const a = 2 * Math.PI * q / nq, r = R * rad(M.speed[i][q % nq]); const x = cx + r * Math.sin(a), y = cy - r * Math.cos(a); q ? rg.lineTo(x, y) : rg.moveTo(x, y); }
+    if (fill) { rg.fillStyle = fill; rg.fill(); }
+    rg.setLineDash(dash); rg.strokeStyle = color; rg.lineWidth = width; rg.stroke(); rg.setLineDash([]);
+  }
+  shape(NV - 1, '#efefef', 2, [], null);
+  if (state.sel > 0) shape(state.sel - 1, '#9c9c9c', 2, [8, 6], null);
+  shape(state.sel, '#e76624', 3.5, [], 'rgba(231,102,36,0.14)');
+}
+function info() {
+  const v = V[state.sel], gm = M.geo[state.sel];
+  document.getElementById('rel').textContent = v.v + (v.m ? ' (master)' : '');
+  document.getElementById('reld').textContent = new Date(v.d + 'T00:00:00Z').toLocaleDateString('en-US', { year: 'numeric', month: 'long', timeZone: 'UTC' });
+  document.getElementById('relg').textContent = gm[0] == null ? `no query of ${state.ds} ran on this release` : `geomean ×${gm[0].toFixed(2)} of the fastest release, ${gm[1]} of ${M.nq} queries ran`;
+}
+function refresh() { draw(); drawRadar(); info(); }
+const slider = document.getElementById('slider');
+function setSel(i, grow) { state.sel = Math.max(0, Math.min(NV - 1, i)); if (grow) state.upto = Math.max(state.sel, M.first); slider.value = state.sel; refresh(); }
+function rebuild() { build(); slider.min = 0; slider.max = NV - 1; slider.value = state.sel; refresh(); }
+slider.addEventListener('input', () => { stopPlay(); setSel(+slider.value, true); });
+dsSel.addEventListener('change', () => { state.ds = dsSel.value; rebuild(); });
+function group(attr, key) { document.querySelectorAll(`[data-${attr}]`).forEach(b => b.addEventListener('click', () => { document.querySelectorAll(`[data-${attr}]`).forEach(x => x.classList.toggle('on', x === b)); state[key] = b.dataset[attr]; rebuild(); })); }
+group('run', 'run'); group('shape', 'shape'); group('h', 'h');
+const spinB = document.getElementById('spin'); spinB.addEventListener('click', () => { state.spin = !state.spin; spinB.classList.toggle('on', state.spin); });
+const playB = document.getElementById('play');
+function stopPlay() { state.playing = false; playB.classList.remove('on'); playB.textContent = '▶ play history'; }
+function startPlay() { state.playing = true; playB.classList.add('on'); playB.textContent = '❚❚ pause'; if (state.sel >= NV - 1) { state.sel = M.first; state.upto = M.first; } }
+playB.addEventListener('click', () => state.playing ? stopPlay() : startPlay());
+let drag = null;
+c3.addEventListener('mousedown', e => { drag = { x: e.clientX, y: e.clientY, yaw: state.yaw, pitch: state.pitch, moved: false }; c3.classList.add('drag'); });
+window.addEventListener('mouseup', e => { if (drag && !drag.moved && state.hover) { stopPlay(); state.upto = NV - 1; setSel(state.hover[0], false); } drag = null; c3.classList.remove('drag'); });
+const tip = document.getElementById('tip');
+function esc(s) { return s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]); }
+c3.addEventListener('mousemove', e => {
+  const r = c3.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  if (drag) { const dx = e.clientX - drag.x, dy = e.clientY - drag.y; if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true; state.yaw = drag.yaw + dx * 0.008; state.pitch = Math.max(-1.4, Math.min(1.4, drag.pitch + dy * 0.006)); tip.style.display = 'none'; draw(); return; }
+  let best = null, bd = 144;
+  for (const p of proj) { const d = (p[0] - mx) ** 2 + (p[1] - my) ** 2; if (d < bd || (d === bd && best && p[4] < best[4])) { bd = d; best = p; } }
+  if (!best) { state.hover = null; tip.style.display = 'none'; draw(); return; }
+  const [, , i, q] = best; state.hover = [i, q];
+  const v = V[i], t = v[state.run][M.off + q], x = M.ratio[i][q];
+  tip.innerHTML = `<b>${esc(v.v)}</b>, ${v.d.substr(0, 7)} &nbsp; <b>${state.ds} Q${q}</b><br>` + (t == null ? 'did not run' : `${t < 0.1 ? (t * 1000).toFixed(1) + ' ms' : t.toFixed(3) + ' s'} (${state.run}), ×${x.toFixed(x < 10 ? 2 : 0)} of the fastest release`) + `<code>${esc(M.d.queries[q].length > 420 ? M.d.queries[q].substr(0, 420) + '…' : M.d.queries[q])}</code>`;
+  tip.style.display = 'block'; tip.style.left = Math.min(e.clientX + 14, window.innerWidth - 440) + 'px'; tip.style.top = (e.clientY + 14) + 'px';
+  draw();
+});
+c3.addEventListener('mouseleave', () => { tip.style.display = 'none'; state.hover = null; draw(); });
+c3.addEventListener('wheel', e => { e.preventDefault(); state.zoom = Math.max(0.4, Math.min(4, state.zoom * Math.exp(-e.deltaY * 0.001))); draw(); }, { passive: false });
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT') return;
+  if (e.key === ' ') { e.preventDefault(); state.playing ? stopPlay() : startPlay(); }
+  if (e.key === 'ArrowLeft') { stopPlay(); setSel(state.sel - 1, false); }
+  if (e.key === 'ArrowRight') { stopPlay(); setSel(state.sel + 1, false); }
+});
+{ const rcan = document.getElementById('ramp'), x = rcan.getContext('2d'); for (let i = 0; i < 300; ++i) { const c = ramp(0.04 + 0.96 * i / 299); x.fillStyle = `rgb(${c})`; x.fillRect(i, 0, 1, 10); } }
+let last = 0, acc = 0;
+function tick(ts) {
+  const dt = Math.min(100, ts - (last || ts)); last = ts;
+  let dirty = false;
+  if (state.spin && !drag) { state.yaw += dt * 0.00018; dirty = true; }
+  if (state.playing) { acc += dt; if (acc > 70) { acc = 0; if (state.sel < NV - 1) { state.sel++; state.upto = state.sel; slider.value = state.sel; drawRadar(); info(); } else stopPlay(); } dirty = true; }
+  if (dirty) draw();
+  requestAnimationFrame(tick);
+}
+window.addEventListener('resize', resize);
+build(); slider.max = NV - 1; slider.value = NV - 1; resize(); drawRadar(); info(); requestAnimationFrame(tick);
+</script>
+</body>
+</html>
