@@ -1,5 +1,5 @@
 {
-  "system": "ClickHouse",
+  "system": "ClickHouse (test: base)",
   "proprietary": "no",
   "hardware": "cpu",
   "tuned": "no",
