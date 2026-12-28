@@ -1,8 +1,17 @@
 #!/bin/bash
 set -e -o pipefail
 
+# Test run for https://github.com/ClickHouse/ClickHouse/pull/144238 and
+# https://github.com/ClickHouse/ClickHouse/issues/86174, not for publication.
+# Variant: code-window. A fixed CI build; the debug info of the master build is
+# removed so that the binaries of all the variants have the same form.
 if [ ! -x /usr/bin/clickhouse ]; then
-    curl -fsSL --retry 10 --retry-delay 60 --retry-all-errors https://clickhouse.com/ | sh
+    command -v strip >/dev/null || sudo apt-get install -y binutils
+    curl -fsSL --retry 10 --retry-delay 60 --retry-all-errors -o clickhouse \
+        https://clickhouse-builds.s3.amazonaws.com/PRs/144238/9d66f80a4b0093292780058ba1a8c079891b2993/pr/build_amd_release/clickhouse
+    chmod +x clickhouse
+    ./clickhouse local --query "SELECT 'bench-variant code-window', version(), buildId()"
+    strip --strip-debug clickhouse
     sudo ./clickhouse install --noninteractive
 fi
 
