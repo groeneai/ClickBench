@@ -1,8 +1,17 @@
 #!/bin/bash
 set -e -o pipefail
 
+# Test run for https://github.com/ClickHouse/ClickHouse/pull/144238 and
+# https://github.com/ClickHouse/ClickHouse/issues/86174, not for publication.
+# Variant: deferred-outdated. A fixed CI build; the debug info of the master build is
+# removed so that the binaries of all the variants have the same form.
 if [ ! -x /usr/bin/clickhouse ]; then
-    curl -fsSL --retry 10 --retry-delay 60 --retry-all-errors https://clickhouse.com/ | sh
+    command -v strip >/dev/null || sudo apt-get install -y binutils
+    curl -fsSL --retry 10 --retry-delay 60 --retry-all-errors -o clickhouse \
+        https://clickhouse-builds.s3.amazonaws.com/REFs/master/a410bde6ba89912023f5abe3c9a1e589310d5a89/masterci/build_amd_release/clickhouse
+    chmod +x clickhouse
+    ./clickhouse local --query "SELECT 'bench-variant deferred-outdated', version(), buildId()"
+    strip --strip-debug clickhouse
     sudo ./clickhouse install --noninteractive
 fi
 
@@ -32,6 +41,8 @@ async_load_databases: false
 merge_tree:
   primary_key_lazy_load: 0
   columns_and_secondary_indices_sizes_lazy_calculation: 0
+  # Emulates loading the Outdated parts 60 seconds after the startup.
+  sleep_before_loading_outdated_parts_ms: 60000
 EOF
 
 # Skip the optional work the server does at startup: mlock of the executable,
